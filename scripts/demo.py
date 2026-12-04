@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end demo driver for the Edge Image Cache.
 
-Runs four narrated scenarios against a live API (default
+Runs five narrated scenarios against a live API (default
 http://127.0.0.1:8080, i.e. the Docker Compose published port):
 
   A. Shared layers ......... pull demo-app:v1 then demo-app:v2; the common
@@ -16,6 +16,13 @@ http://127.0.0.1:8080, i.e. the Docker Compose published port):
                              pod-free LRU image demo-app:v2 is evicted; the
                              pod-pinned demo-app:v1, demo-extra and the shared
                              base layer survive.
+  E. Pod reservations ...... during a throttled slow pull, create a batch Pod
+                             with reserve_bytes (512 KiB) on cached v1; /usage
+                             shows the Pod hold and the pull's unwritten plan;
+                             an over-quota reservation is rejected with 507 and
+                             leaves no Pod; stop/start retain the hold; after
+                             the pull finishes, deleting the Pod releases the
+                             reservation and allocatable grows back exactly.
 
 The script prints the equivalent curl request for every step and asserts the
 key invariants.  It is stdlib-only so it runs with system Python 3.
@@ -352,6 +359,158 @@ def main() -> int:
     check("pod on evicted image is rejected",
           status == 409 and denied.get("error", {}).get("code") == "IMAGE_NOT_AVAILABLE",
           (status, denied))
+
+    # ============================================================ Scenario E
+    header("SCENARIO E - Pod temp-disk reservation during a slow pull; delete releases")
+    cprint("   The shared CACHE_QUOTA_BYTES budget covers committed layers,")
+    cprint("   download staging, durable Pod reserve_bytes holds and the")
+    cprint("   pull's not-yet-written plan.  This scenario runs on a fresh reset.")
+    reset()
+    step("pull demo-app:v1 - the already-cached image the batch Pod will run from")
+    j1e = pull("demo-app:v1")
+    check("E: demo-app:v1 pulled", j1e["status"] == "succeeded", j1e.get("error"))
+
+    slow_size = next(
+        (img.get("size_bytes", 0) for img in source.get("seed", {}).get("images", [])
+         if img["reference"] == "demo-slow:v1"),
+        1024 * 1024,
+    )
+    cprint(f"   demo-slow:v1 declared layer size: {slow_size} bytes")
+
+    step("start a throttled slow pull of demo-slow:v1 (128 KiB/s, ~8s)")
+    slow_payload_e = {"image": "demo-slow:v1", "throttle_bps": 131072}
+    curl_line("POST", "/api/v1/images/pull", slow_payload_e)
+    status, body_e = call("POST", "/api/v1/images/pull", slow_payload_e)
+    check("E: slow pull accepted (202)", status == 202, (status, body_e))
+    slow_job_e = body_e["job"]["id"]
+
+    step("poll /usage until the pull's early reservation is deducted")
+    usage_plan_e = None
+    for _ in range(80):
+        _, usage_plan_e = call("GET", "/api/v1/usage")
+        if usage_plan_e.get("pull_reserved_bytes", 0) > 0:
+            break
+        time.sleep(0.1)
+    cprint(f"   usage while pull plans/downloads: {json.dumps(usage_plan_e, indent=2)}")
+    check("E: pull's unwritten plan is reserved (pull_reserved_bytes > 0)",
+          usage_plan_e is not None and usage_plan_e["pull_reserved_bytes"] > 0,
+          usage_plan_e)
+    check("E: usage separately reports Pod reservation and allocatable bytes",
+          usage_plan_e is not None
+          and "pod_reserved_bytes" in usage_plan_e
+          and "allocatable_bytes" in usage_plan_e,
+          usage_plan_e)
+    check("E: allocatable = quota - disk - pod holds - pull hold",
+          usage_plan_e is not None
+          and usage_plan_e["allocatable_bytes"] == (
+              usage_plan_e["quota_bytes"] - usage_plan_e["used_bytes"]
+              - usage_plan_e["pod_reserved_bytes"]
+              - usage_plan_e["pull_reserved_bytes"]),
+          usage_plan_e)
+
+    reserve_e = 512 * 1024
+    step(f"during the slow pull, create batch Pod 'batch-temp' with "
+         f"reserve_bytes={reserve_e} (uses cached v1; no wait, no eviction)")
+    pod_payload_e = {
+        "name": "batch-temp",
+        "image": "demo-app:v1",
+        "reserve_bytes": reserve_e,
+    }
+    curl_line("POST", "/api/v1/pods", pod_payload_e)
+    status, pod_e = call("POST", "/api/v1/pods", pod_payload_e)
+    check("E: reserved Pod created while pull is in progress",
+          status == 201 and pod_e.get("state") == "running"
+          and pod_e.get("reserve_bytes") == reserve_e,
+          (status, pod_e))
+
+    _, usage_r_e = call("GET", "/api/v1/usage")
+    cprint(f"   usage after Pod reservation: {json.dumps(usage_r_e, indent=2)}")
+    check("E: pod_reserved_bytes equals the requested hold",
+          usage_r_e["pod_reserved_bytes"] == reserve_e, usage_r_e)
+    check("E: unified accounted total never exceeds quota",
+          usage_r_e["accounted_bytes"] <= usage_r_e["quota_bytes"], usage_r_e)
+    check("E: allocatable reconciles after the new hold",
+          usage_r_e["allocatable_bytes"] == (
+              usage_r_e["quota_bytes"] - usage_r_e["used_bytes"]
+              - usage_r_e["pod_reserved_bytes"]
+              - usage_r_e["pull_reserved_bytes"]),
+          usage_r_e)
+    check("E: reservation appears in usage.pod_reservations",
+          any(p["pod_id"] == "batch-temp" and p["reserve_bytes"] == reserve_e
+              for p in usage_r_e.get("pod_reservations", [])),
+          usage_r_e.get("pod_reservations"))
+
+    step("request one byte more than the live allocatable headroom -> must fail")
+    over_payload_e = {
+        "name": "over-reserve",
+        "image": "demo-app:v1",
+        "reserve_bytes": usage_r_e["allocatable_bytes"] + 1,
+    }
+    curl_line("POST", "/api/v1/pods", over_payload_e)
+    status, over_e = call("POST", "/api/v1/pods", over_payload_e)
+    check("E: over-quota reservation -> 507 INSUFFICIENT_SPACE",
+          status == 507 and over_e.get("error", {}).get("code") == "INSUFFICIENT_SPACE",
+          (status, over_e))
+    status, pods_e = call("GET", "/api/v1/pods")
+    check("E: rejected Pod was not recorded and holds are unchanged",
+          all(p["id"] != "over-reserve" for p in pods_e["pods"])
+          and call("GET", "/api/v1/usage")[1]["pod_reserved_bytes"] == reserve_e,
+          pods_e)
+
+    step("the 'reserved_bytes' request alias is accepted too, then removed")
+    status, alias_e = call("POST", "/api/v1/pods", {
+        "name": "alias-temp", "image": "demo-app:v1", "reserved_bytes": 65536})
+    check("E: reserved_bytes alias works",
+          status == 201 and alias_e.get("reserve_bytes") == 65536, (status, alias_e))
+    status, _ = call("DELETE", "/api/v1/pods/alias-temp")
+    check("E: alias Pod deleted", status == 200, status)
+
+    step("stop and start batch-temp while the pull runs; reservation is retained")
+    curl_line("POST", "/api/v1/pods/batch-temp/stop")
+    status, stopped_e = call("POST", "/api/v1/pods/batch-temp/stop")
+    check("E: stop keeps reserve_bytes",
+          status == 200 and stopped_e.get("state") == "stopped"
+          and stopped_e.get("reserve_bytes") == reserve_e, (status, stopped_e))
+    status, usage_stop_e = call("GET", "/api/v1/usage")
+    check("E: usage hold unchanged while stopped",
+          usage_stop_e["pod_reserved_bytes"] == reserve_e, usage_stop_e)
+    curl_line("POST", "/api/v1/pods/batch-temp/start")
+    status, started_e = call("POST", "/api/v1/pods/batch-temp/start")
+    check("E: start keeps reserve_bytes",
+          status == 200 and started_e.get("state") == "running"
+          and started_e.get("reserve_bytes") == reserve_e, (status, started_e))
+
+    step("wait for the throttled slow pull to finish (the Pod hold never blocked it)")
+    jslow_e = wait_job(slow_job_e)
+    check("E: slow pull succeeded alongside the reservation",
+          jslow_e["status"] == "succeeded", jslow_e.get("error"))
+    _, usage_done_e = call("GET", "/api/v1/usage")
+    check("E: pull reservation released after completion",
+          usage_done_e["pull_reserved_bytes"] == 0, usage_done_e)
+    check("E: Pod reservation still held after the pull",
+          usage_done_e["pod_reserved_bytes"] == reserve_e, usage_done_e)
+    check("E: final accounted usage stays within quota",
+          usage_done_e["accounted_bytes"] <= usage_done_e["quota_bytes"],
+          usage_done_e)
+
+    step("delete batch-temp -> its reservation is released and allocatable returns")
+    _, usage_before_del_e = call("GET", "/api/v1/usage")
+    curl_line("DELETE", "/api/v1/pods/batch-temp")
+    status, deleted_e = call("DELETE", "/api/v1/pods/batch-temp")
+    check("E: DELETE batch-temp ok", status == 200 and deleted_e.get("deleted") is True,
+          (status, deleted_e))
+    _, usage_after_del_e = call("GET", "/api/v1/usage")
+    cprint(f"   usage before delete: allocatable={usage_before_del_e['allocatable_bytes']} "
+           f"pod_reserved={usage_before_del_e['pod_reserved_bytes']}")
+    cprint(f"   usage after delete:  allocatable={usage_after_del_e['allocatable_bytes']} "
+           f"pod_reserved={usage_after_del_e['pod_reserved_bytes']}")
+    check("E: pod_reserved_bytes back to 0",
+          usage_after_del_e["pod_reserved_bytes"] == 0, usage_after_del_e)
+    check("E: allocatable recovered by exactly the released reserve_bytes",
+          usage_after_del_e["allocatable_bytes"]
+          == usage_before_del_e["allocatable_bytes"] + reserve_e,
+          (usage_before_del_e["allocatable_bytes"],
+           usage_after_del_e["allocatable_bytes"]))
 
     # ============================================================ summary
     header("DEMO SUMMARY")

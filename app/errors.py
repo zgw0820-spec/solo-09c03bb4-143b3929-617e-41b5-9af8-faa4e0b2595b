@@ -59,6 +59,13 @@ class PodConflict(CacheError):
     code = "POD_ALREADY_EXISTS"
 
 
+class PodRecordWriteError(CacheError):
+    """Persisting a pod record (pods.json) failed; the create is rolled back."""
+
+    status_code = 500
+    code = "POD_RECORD_WRITE_FAILED"
+
+
 class ResetDisabled(CacheError):
     status_code = 403
     code = "RESET_DISABLED"
@@ -76,7 +83,7 @@ class DigestMismatchError(PullError):
 
 
 class InsufficientSpaceError(CacheError):
-    """Eviction could not free enough bytes for the requested pull."""
+    """Eviction could not free enough bytes for the requested allocation."""
 
     status_code = 507
     code = "INSUFFICIENT_SPACE"
@@ -90,19 +97,32 @@ class InsufficientSpaceError(CacheError):
         needed_bytes: int,
         shortfall: int,
         evicted: list[dict[str, Any]] | None = None,
+        pod_reserved_bytes: int = 0,
+        pull_reserved_bytes: int = 0,
+        requested_bytes: int | None = None,
     ):
-        super().__init__(
-            message,
-            extra={
-                "quota_bytes": quota_bytes,
-                "used_bytes": used_bytes,
-                "needed_bytes": needed_bytes,
-                "shortfall_bytes": shortfall,
-                "evicted": evicted or [],
-            },
-        )
+        extra: dict[str, Any] = {
+            "quota_bytes": quota_bytes,
+            "used_bytes": used_bytes,
+            "needed_bytes": needed_bytes,
+            "shortfall_bytes": shortfall,
+            "evicted": evicted or [],
+        }
+        # Reservation-aware accounting context (Pod temp-disk holds and the
+        # not-yet-written portion of an in-flight pull).  Only include keys
+        # when they are meaningful so older consumers keep their shape.
+        if pod_reserved_bytes:
+            extra["pod_reserved_bytes"] = pod_reserved_bytes
+        if pull_reserved_bytes:
+            extra["pull_reserved_bytes"] = pull_reserved_bytes
+        if requested_bytes is not None:
+            extra["requested_bytes"] = requested_bytes
+        super().__init__(message, extra=extra)
         self.quota_bytes = quota_bytes
         self.used_bytes = used_bytes
         self.needed_bytes = needed_bytes
         self.shortfall = shortfall
         self.evicted = evicted or []
+        self.pod_reserved_bytes = pod_reserved_bytes
+        self.pull_reserved_bytes = pull_reserved_bytes
+        self.requested_bytes = requested_bytes

@@ -53,6 +53,33 @@ class PullRequest(BaseModel):
 class PodCreateRequest(BaseModel):
     image: str = Field(..., min_length=1, max_length=256, examples=["demo-app:v1"])
     name: str | None = Field(default=None, max_length=128)
+    reserve_bytes: int | None = Field(
+        default=None,
+        ge=0,
+        le=1024 * 1024 * 1024 * 1024,  # 1 TiB sanity bound; real limit is the quota
+        description=(
+            "Bytes of temporary/ephemeral disk reserved for this batch Pod and "
+            "held against CACHE_QUOTA_BYTES together with layers and staging. "
+            "Omit (or send 0) for no reservation. The hold persists across "
+            "stop/start and service restart and is released only on DELETE."
+        ),
+        examples=[524288],
+    )
+    #: Accepted spelling alias for ``reserve_bytes`` (older clients/scripts).
+    reserved_bytes: int | None = Field(
+        default=None,
+        ge=0,
+        le=1024 * 1024 * 1024 * 1024,
+        deprecated=True,
+        description="Deprecated alias for reserve_bytes.",
+    )
+
+    def effective_reserve_bytes(self) -> int:
+        if self.reserve_bytes is not None:
+            return self.reserve_bytes
+        if self.reserved_bytes is not None:
+            return self.reserved_bytes
+        return 0
 
 
 def image_summary(record, pods: PodManager) -> dict[str, Any]:
@@ -147,21 +174,75 @@ def make_api_router(
     async def usage() -> dict:
         committed = store.committed_bytes()
         staging = store.staging_bytes()
-        used = committed + staging
+        disk_used = committed + staging
         quota = settings.quota_bytes
+        pod_reserved = pods.pod_reserved_bytes()
+        pull_reserved = pulls.pull_pending_reserved_bytes()
+        snapshot = store.quota_snapshot(
+            pod_reserved_bytes=pod_reserved,
+            pull_reserved_bytes=pull_reserved,
+        )
         layer_files = [p for p in store.blobs_dir.iterdir() if p.is_file()] if store.blobs_dir.is_dir() else []
+        active_pull_jobs = [
+            job
+            for job in pulls.list_jobs(limit=1000)
+            if job.status == "pulling"
+        ]
         return {
             "quota_bytes": quota,
-            "used_bytes": used,
+            # Disk-only occupancy (committed layer files + staging parts).
+            # Kept unchanged for backward compatibility with earlier clients.
+            "used_bytes": disk_used,
             "committed_layer_bytes": committed,
             "staging_bytes": staging,
-            "free_bytes": max(0, quota - used),
-            "utilization": round(used / quota, 4) if quota > 0 else None,
+            # Logical holds that share the same quota budget.
+            "pod_reserved_bytes": pod_reserved,
+            "pull_reserved_bytes": pull_reserved,
+            "reserved_bytes": snapshot.reservation_bytes,
+            "accounted_bytes": snapshot.accounted_bytes,
+            # Bytes a new Pod reservation / allocation may still claim.
+            "allocatable_bytes": snapshot.allocatable_bytes,
+            # Alias for callers preferring the "available" spelling.
+            "available_bytes": snapshot.allocatable_bytes,
+            # Disk-only headroom (quota - used_bytes), backward-compatible.
+            "free_bytes": max(0, quota - disk_used),
+            "utilization": round(disk_used / quota, 4) if quota > 0 else None,
+            "accounted_utilization": (
+                round(snapshot.accounted_bytes / quota, 4) if quota > 0 else None
+            ),
             "layer_file_count": len(layer_files),
             "image_count": len(store.list_images()),
             "pod_count": len(pods.list()),
             "active_pull": pulls.active_job_id,
-            "accounting": "committed layer blobs + staging parts share quota_bytes",
+            "pod_reservations": [
+                {
+                    "pod_id": pod.id,
+                    "name": pod.name,
+                    "state": pod.state,
+                    "reserve_bytes": pod.reserve_bytes,
+                }
+                for pod in pods.list()
+                if pod.reserve_bytes > 0
+            ],
+            "pull_reservations": [
+                {
+                    "job_id": job.id,
+                    "image": job.reference,
+                    "phase": job.phase,
+                    "planned_download_bytes": job.planned_download_bytes,
+                    "bytes_downloaded": job.bytes_downloaded,
+                    "reserved_bytes": max(
+                        0, job.planned_download_bytes - job.bytes_downloaded
+                    ),
+                }
+                for job in active_pull_jobs
+                if job.planned_download_bytes > job.bytes_downloaded
+            ],
+            "accounting": (
+                "CACHE_QUOTA_BYTES is shared by committed layer blobs, staging "
+                "parts, durable pod reserve_bytes holds and the unwritten plan "
+                "of active pulls; allocatable_bytes is quota minus all of these."
+            ),
         }
 
     @router.get("/layers")
@@ -172,7 +253,11 @@ def make_api_router(
 
     @router.post("/pods", status_code=201)
     async def create_pod(req: PodCreateRequest) -> dict:
-        pod = pods.create(image=req.image, name=req.name)
+        pod = pods.create(
+            image=req.image,
+            name=req.name,
+            reserve_bytes=req.effective_reserve_bytes(),
+        )
         return pod.to_dict()
 
     @router.get("/pods")

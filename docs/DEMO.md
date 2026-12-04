@@ -194,3 +194,100 @@ curl -sS -i -X POST http://127.0.0.1:8080/api/v1/pods \
 无 Pod 镜像仍放不下，job 会以 `failed / INSUFFICIENT_SPACE` 结束，错误体含
 `quota_bytes / used_bytes / needed_bytes / shortfall_bytes / evicted`。
 `tests/test_unit.py::test_insufficient_space_job_fails_with_code` 覆盖该路径。
+
+## 7. Pod 临时盘预留：慢拉取期间申请，删 Pod 后释放
+
+批处理 Pod 在边缘节点上要先留出临时盘，避免镜像下载把空间吃光。`POST /pods`
+的可选字段 `reserve_bytes` 是该 Pod 在共享 `CACHE_QUOTA_BYTES` 上的逻辑预留
+（字节）。**不传该字段、或旧版本写出的 `pods.json` 记录，都按 0 算**。
+预留写入 `pods.json`，stop/start 与服务重启都保留，只有 `DELETE /pods/{id}`
+释放。预留、已提交层、下载 staging、以及拉取“已提前规划但尚未写盘”的部分
+共用同一个限额；`GET /api/v1/usage` 把 Pod 预留和还能分配的字节单列出来。
+
+> 一键自动版：`./scripts/demo.sh` 的 **Scenario E**（24 项断言），
+> `tests/selftest.py` 也包含同一流程的真实 HTTP 断言和一次 uvicorn 重启
+> 持久性校验。下面是可逐条粘贴的 curl（按 Compose 的 4 MiB 配额调过尺寸）。
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/api/v1/admin/reset >/dev/null
+
+# 1) 先把 Pod 要运行的镜像拉好（已缓存镜像才能建 Pod），并等 job 成功
+curl -sS -X POST http://127.0.0.1:8080/api/v1/images/pull \
+  -H 'Content-Type: application/json' -d '{"image":"demo-app:v1"}'
+
+# 2) 发起 128 KiB/s 的限速慢拉取 demo-slow:v1（约 1 MiB，~8 秒窗口）
+SLOW=$(curl -sS -X POST http://127.0.0.1:8080/api/v1/images/pull \
+  -H 'Content-Type: application/json' \
+  -d '{"image":"demo-slow:v1","throttle_bps":131072}' \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["job"]["id"])')
+
+# 3) 轮询 usage，直到 pull_reserved_bytes > 0：拉取规划后、字节尚未落盘的
+#    部分（这里是 1049089）已经从余量里扣掉
+for i in $(seq 1 50); do
+  U=$(curl -sS http://127.0.0.1:8080/api/v1/usage)
+  echo "$U" | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d["pull_reserved_bytes"], d["allocatable_bytes"])' \
+    | grep -q '^[1-9]' && { echo "$U" | python3 -m json.tool; break; }
+  sleep 0.1
+done
+# 典型值（v1 已占 787062，slow 计划 1049089）：
+#   pod_reserved_bytes=0  pull_reserved_bytes=1049089
+#   accounted_bytes=1836151  allocatable_bytes=2358153
+
+# 4) 慢拉取期间，用已缓存的 v1 创建批处理 Pod，预留 512 KiB。
+#    立即返回 201，不等下载结束，也不触发任何镜像清退。
+curl -sS -X POST http://127.0.0.1:8080/api/v1/pods \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"batch-temp","image":"demo-app:v1","reserve_bytes":524288}' \
+  | python3 -m json.tool
+# 响应里同时有 canonical 的 reserve_bytes 与兼容别名 reserved_bytes。
+
+curl -sS http://127.0.0.1:8080/api/v1/usage | python3 -m json.tool
+# 预期：pod_reserved_bytes=524288；allocatable_bytes 恰好比第 3 步少 524288
+#       （1833865）；accounted_bytes=2360439 <= quota_bytes=4194304；
+#       pod_reservations[0] = {pod_id:"batch-temp", reserve_bytes:524288,...}
+
+# 5) 超额预留（比当前可分配多 1 字节）-> 507 INSUFFICIENT_SPACE；
+#    错误体带 quota/used/shortfall 与 pod_reserved_bytes；
+#    不会创建 over-reserve，原有 512 KiB 预留不变。
+A=$(curl -sS http://127.0.0.1:8080/api/v1/usage | python3 -c 'import sys,json;print(json.load(sys.stdin)["allocatable_bytes"])')
+curl -sS -i -X POST http://127.0.0.1:8080/api/v1/pods \
+  -H 'Content-Type: application/json' \
+  -d "{\"name\":\"over-reserve\",\"image\":\"demo-app:v1\",\"reserve_bytes\":$((A+1))}"
+curl -sS http://127.0.0.1:8080/api/v1/pods | python3 -m json.tool
+
+# 6) 停/启 Pod：记录与预留都在（usage 的 pod_reserved_bytes 不变）
+curl -sS -X POST http://127.0.0.1:8080/api/v1/pods/batch-temp/stop | python3 -m json.tool
+curl -sS http://127.0.0.1:8080/api/v1/usage | python3 -c 'import sys,json;print("pod_reserved=",json.load(sys.stdin)["pod_reserved_bytes"])'
+curl -sS -X POST http://127.0.0.1:8080/api/v1/pods/batch-temp/start | python3 -m json.tool
+
+# 7) 等慢拉取成功：它的提前留量随 job 结束自动消失，而 Pod 预留仍在
+curl -sS http://127.0.0.1:8080/api/v1/pulls/$SLOW | python3 -c 'import sys,json;j=json.load(sys.stdin);print(j["status"], j["phase"])'
+curl -sS http://127.0.0.1:8080/api/v1/usage | python3 -m json.tool
+# 此时 used_bytes=1836151（v1+slow 两个镜像的物理层），
+# pod_reserved_bytes=524288，allocatable_bytes=1833865。
+
+# 8) 删除 Pod -> 预留释放，allocatable 精确回升 524288（回到 2358153）
+curl -sS -X DELETE http://127.0.0.1:8080/api/v1/pods/batch-temp | python3 -m json.tool
+curl -sS http://127.0.0.1:8080/api/v1/usage | python3 -m json.tool
+```
+
+### 重启持久性（手工核验）
+
+```bash
+# 带预留的 Pod 存在时重启服务（Compose: docker compose restart；
+# 本地: 杀掉 uvicorn 后用同一个 DATA_DIR 重新启动），然后：
+curl -sS http://127.0.0.1:8080/api/v1/pods/batch-temp | python3 -m json.tool
+curl -sS http://127.0.0.1:8080/api/v1/usage | python3 -m json.tool
+# reserve_bytes 与 pod_reserved_bytes 与重启前一致；data/cache/pods.json 里有记录。
+```
+
+### 拉取不能占用 Pod 已留容量
+
+当配额紧张且某个 Pod 的 `reserve_bytes` 使“磁盘 + 预留 + 缺失层”超过
+`CACHE_QUOTA_BYTES` 时，拉取在清退规划阶段即失败：被 Pod 引用的镜像本来就
+不是清退候选，Pod 预留也不可回收；job 为 `failed / INSUFFICIENT_SPACE`，
+错误体含 `pod_reserved_bytes`，随后按既有规则删除整个 staging 目录与本次
+新提交的层（见第 5 节回滚），Pod 及其预留不受影响。
+`tests/test_unit.py::PullFlowTests::test_pull_cannot_spend_pod_reserved_capacity_and_still_rolls_back`
+以 1.5 MiB 配额 + v1(约 787 KiB) + 100 KiB 预留 + demo-slow(约 1 MiB)
+确定性覆盖该路径。

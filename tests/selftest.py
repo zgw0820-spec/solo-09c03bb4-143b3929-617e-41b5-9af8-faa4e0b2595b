@@ -311,6 +311,188 @@ def main() -> int:
             r = client.post("/api/v1/pods", json={"image": "demo-app:v2"})
             check("pod on evicted v2 -> 409", r.status_code == 409, (r.status_code, r.text))
 
+            # ---- Pod temp-disk reservations share the quota -------------
+            client.post("/api/v1/admin/reset")
+            r = client.post("/api/v1/images/pull", json={"image": "demo-app:v1"})
+            jrv1 = wait_job(client, r.json()["job"]["id"])
+            check("reservation: v1 pull succeeds",
+                  jrv1["status"] == "succeeded", jrv1.get("error"))
+
+            r = client.post(
+                "/api/v1/images/pull",
+                json={"image": "demo-slow:v1", "throttle_bps": 262144},
+            )
+            check("reservation: slow pull accepted", r.status_code == 202, r.text)
+            rslow_id = r.json()["job"]["id"]
+
+            # Wait for the pull's early quota hold (planned bytes not yet on
+            # disk) to become visible in /usage.
+            usage_plan = None
+            for _ in range(80):
+                usage_plan = client.get("/api/v1/usage").json()
+                if usage_plan.get("pull_reserved_bytes", 0) > 0:
+                    break
+                time.sleep(0.1)
+            check("reservation: pull early hold visible (unwritten plan)",
+                  usage_plan is not None and usage_plan["pull_reserved_bytes"] > 0,
+                  usage_plan)
+            check("reservation: usage exposes pod/allocatable fields",
+                  all(k in usage_plan for k in (
+                      "pod_reserved_bytes", "pull_reserved_bytes",
+                      "reserved_bytes", "accounted_bytes", "allocatable_bytes")),
+                  usage_plan)
+            check("reservation: allocatable reconciles with the unified ledger",
+                  usage_plan["allocatable_bytes"] == (
+                      usage_plan["quota_bytes"]
+                      - usage_plan["used_bytes"]
+                      - usage_plan["pod_reserved_bytes"]
+                      - usage_plan["pull_reserved_bytes"]),
+                  usage_plan)
+
+            reserve_bytes = 512 * 1024
+            r = client.post("/api/v1/pods", json={
+                "name": "batch-temp", "image": "demo-app:v1",
+                "reserve_bytes": reserve_bytes})
+            check("reservation: reserved pod created during slow pull",
+                  r.status_code == 201
+                  and r.json().get("reserve_bytes") == reserve_bytes
+                  and r.json().get("reserved_bytes") == reserve_bytes,
+                  (r.status_code, r.text))
+
+            usage_res = client.get("/api/v1/usage").json()
+            check("reservation: pod_reserved_bytes == requested",
+                  usage_res["pod_reserved_bytes"] == reserve_bytes, usage_res)
+            check("reservation: accounted bytes within quota",
+                  usage_res["accounted_bytes"] <= usage_res["quota_bytes"],
+                  usage_res)
+            check("reservation: pod detail lists the hold",
+                  any(p["pod_id"] == "batch-temp"
+                      and p["reserve_bytes"] == reserve_bytes
+                      for p in usage_res["pod_reservations"]),
+                  usage_res)
+
+            # One byte over the live allocatable headroom must be rejected with
+            # 507 and leave neither the pod nor the hold behind.
+            boundary = usage_res["allocatable_bytes"] + 1
+            r = client.post("/api/v1/pods", json={
+                "name": "over-reserve", "image": "demo-app:v1",
+                "reserve_bytes": boundary})
+            check("reservation: over-quota create -> 507 INSUFFICIENT_SPACE",
+                  r.status_code == 507
+                  and r.json()["error"]["code"] == "INSUFFICIENT_SPACE",
+                  (r.status_code, r.text))
+            pods_now = client.get("/api/v1/pods").json()["pods"]
+            check("reservation: rejected pod absent and hold unchanged",
+                  all(p["id"] != "over-reserve" for p in pods_now)
+                  and client.get("/api/v1/usage").json()["pod_reserved_bytes"]
+                  == reserve_bytes,
+                  pods_now)
+
+            # The reserved_bytes request alias is accepted as well.
+            r = client.post("/api/v1/pods", json={
+                "name": "alias-temp", "image": "demo-app:v1",
+                "reserved_bytes": 65536})
+            check("reservation: reserved_bytes alias accepted",
+                  r.status_code == 201
+                  and r.json().get("reserve_bytes") == 65536,
+                  (r.status_code, r.text))
+            client.delete("/api/v1/pods/alias-temp")
+
+            # Stop/start must preserve the reservation.
+            r = client.post("/api/v1/pods/batch-temp/stop")
+            check("reservation: stop keeps reserve",
+                  r.status_code == 200 and r.json()["state"] == "stopped"
+                  and r.json()["reserve_bytes"] == reserve_bytes, r.text)
+            check("reservation: usage hold unchanged after stop",
+                  client.get("/api/v1/usage").json()["pod_reserved_bytes"]
+                  == reserve_bytes)
+            r = client.post("/api/v1/pods/batch-temp/start")
+            check("reservation: start keeps reserve",
+                  r.status_code == 200 and r.json()["state"] == "running"
+                  and r.json()["reserve_bytes"] == reserve_bytes, r.text)
+
+            # A second reserved pod kept across the process restart below.
+            r = client.post("/api/v1/pods", json={
+                "name": "restart-keeper", "image": "demo-app:v1",
+                "reserve_bytes": 131072})
+            check("reservation: restart-keeper created",
+                  r.status_code == 201, r.text)
+
+            jrslow = wait_job(client, rslow_id, timeout=60)
+            check("reservation: slow pull completes despite concurrent holds",
+                  jrslow["status"] == "succeeded", jrslow.get("error"))
+            usage_done = client.get("/api/v1/usage").json()
+            check("reservation: pull hold released; pod holds remain",
+                  usage_done["pull_reserved_bytes"] == 0
+                  and usage_done["pod_reserved_bytes"] == reserve_bytes + 131072,
+                  usage_done)
+            check("reservation: final accounted within 4 MiB",
+                  usage_done["accounted_bytes"] <= usage_done["quota_bytes"],
+                  usage_done)
+
+            # Deleting batch-temp releases exactly its reservation.
+            before_del = client.get("/api/v1/usage").json()
+            r = client.delete("/api/v1/pods/batch-temp")
+            check("reservation: delete pod ok", r.status_code == 200, r.text)
+            after_del = client.get("/api/v1/usage").json()
+            check("reservation: deleted hold released in usage",
+                  after_del["pod_reserved_bytes"] == 131072, after_del)
+            check("reservation: allocatable grows by exactly released bytes",
+                  after_del["allocatable_bytes"]
+                  == before_del["allocatable_bytes"] + reserve_bytes,
+                  (before_del["allocatable_bytes"], after_del["allocatable_bytes"]))
+
+            # ---- restart: reservations are durable in pods.json ----------
+            print("[selftest] restarting uvicorn to verify reservation "
+                  "persistence ...", flush=True)
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            log_handle.flush()
+            log_handle.close()
+            restart_log = run_dir / "uvicorn-restart.log"
+            log_handle = open(restart_log, "wb")  # noqa: SIM115 - closed in finally
+            proc = subprocess.Popen(
+                [
+                    sys.executable, "-m", "uvicorn", "app.main:app",
+                    "--host", "127.0.0.1", "--port", str(port),
+                ],
+                cwd=str(REPO_ROOT),
+                env=env,
+                stdout=log_handle,
+                stderr=subprocess.STDOUT,
+            )
+            if not wait_health(client, timeout=45):
+                print("[selftest] restarted server did not become healthy; "
+                      "log tail:")
+                print(restart_log.read_text(errors="replace")[-4000:])
+                return 2
+            r = client.get("/api/v1/pods/restart-keeper")
+            check("restart: reserved pod record survives",
+                  r.status_code == 200
+                  and r.json()["reserve_bytes"] == 131072
+                  and r.json()["state"] == "running",
+                  (r.status_code, r.text))
+            ru = client.get("/api/v1/usage").json()
+            check("restart: pod reservation accounting survives",
+                  ru["pod_reserved_bytes"] == 131072, ru)
+            r = client.get("/api/v1/images")
+            check("restart: cached image survives",
+                  r.status_code == 200
+                  and any(i["reference"] == "demo-app:v1"
+                          for i in r.json()["images"]),
+                  r.text[:200])
+            r = client.post("/api/v1/pods/restart-keeper/stop")
+            check("restart: stop after restart retains reservation",
+                  r.status_code == 200
+                  and r.json()["reserve_bytes"] == 131072, r.text)
+            r = client.post("/api/v1/pods/restart-keeper/start")
+            check("restart: start after restart ok",
+                  r.status_code == 200, r.text)
+
             # ---- reset-disabled path is enforced elsewhere; check 404 --
             r = client.get("/api/v1/pulls/nope")
             check("unknown job -> 404", r.status_code == 404, r.status_code)

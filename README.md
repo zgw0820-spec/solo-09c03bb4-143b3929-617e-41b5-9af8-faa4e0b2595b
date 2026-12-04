@@ -9,10 +9,18 @@
 - **全局同一时间只拉一个镜像**（第二个并发拉取立即 `409 PULL_IN_PROGRESS`，
   响应里带当前 job id）；拉取在后台 job 中进行，可轮询进度；
 - **拉取期间可用已缓存的完整镜像模拟 Pod 启停**（`/api/v1/pods`）；
+- **批处理 Pod 可申请临时盘预留**：`POST /api/v1/pods` 支持
+  `reserve_bytes`（缺省/旧记录按 0），预留随 `pods.json` 持久化，停启 Pod、
+  重启服务都保留，只有删除 Pod 才释放；
+- **预留、已提交层、下载暂存与拉取的提前留量共用一个字节限额**
+  （`CACHE_QUOTA_BYTES`），合计不得超额；慢拉取期间用已缓存镜像创建带预留的
+  Pod 不必等下载、也不靠清退镜像；拉取不能占用已留给 Pod 的容量，
+  空间不足则 job 失败并按原规则清理本次下载；
 - **层文件与下载暂存共用一个字节限额**（`CACHE_QUOTA_BYTES`）；
 - **配额不足时按 LRU 只清退没有 Pod 引用的镜像**；删除层前做引用计数，
   其他缓存镜像和本次拉取仍需要的共享层一律保留；清退后仍不够则
-  job 失败并返回 `INSUFFICIENT_SPACE`；
+  job 失败并返回 `INSUFFICIENT_SPACE`；Pod 预留不足时建 Pod 返回 507 且
+  不留记录、不占额度，`pods.json` 写盘失败会回滚内存中的新 Pod；
 - **拉取失败自动回滚**：删除本次新提交的层和整个 staging 目录；
   未下齐/失败的镜像状态不是 available，不能启动 Pod；已清退的空闲镜像不找回；
 - **API 查询当前可用镜像、每层引用关系和字节占用**；
@@ -29,7 +37,7 @@
 docker compose up --build -d
 # 等待健康检查
 curl -sS http://127.0.0.1:8080/health
-# 一键演示（自动跑共享层 / 并发锁 / Pod 启停 / 断传 / 清退并断言）
+# 一键演示（自动跑共享层 / 并发锁 / Pod 启停 / 断传 / 清退 / 预留与释放并断言）
 ./scripts/demo.sh
 # 或查看逐条 curl： docs/DEMO.md
 ```
@@ -73,7 +81,7 @@ BASE_URL=http://127.0.0.1:8000 python3 scripts/demo.py
 │   blobs/sha256/<hex>   已提交层（内容寻址，共享只存一份）      │
 │   staging/<pull-id>/<hex>.part  下载暂存（与层共用配额）      │
 │   images/<key>.json    完整镜像记录（manifest/层摘要/尺寸）   │
-│   pods.json            模拟 Pod 记录（镜像引用/pin）          │
+│   pods.json            模拟 Pod 记录（镜像引用/pin/reserve_bytes 预留）│
 └──────────────────────────────────────────────────────────────┘
 ```
 
@@ -84,7 +92,8 @@ BASE_URL=http://127.0.0.1:8000 python3 scripts/demo.py
 2. 后台任务从内置源取 manifest（校验 `Docker-Content-Digest`）、config，
    得到完整层描述符（摘要 + 尺寸）。
 3. 已存在且按摘要命名的层直接复用，记入 `reused_layers`。
-4. 计算 `已用(层+staging) + 缺失层字节`；超配额则调用清退：
+4. 计算 `磁盘已用(层+staging) + ΣPod reserve_bytes + 缺失层字节`；超配额则
+   调用清退（Pod 预留不可回收）：
    - 候选 = 状态 available 且不被任何 Pod 记录引用的镜像，按
      `last_used_at` 升序（LRU）；
    - 逐个删除镜像记录，再删除**无任何剩余镜像记录引用、且不在本次拉取
@@ -108,9 +117,9 @@ BASE_URL=http://127.0.0.1:8000 python3 scripts/demo.py
 | `GET /api/v1/images/{reference}` | 单个镜像详情，如 `/api/v1/images/demo-app:v1` |
 | `POST /api/v1/images/pull` | 发起拉取；body `{"image":"demo-app:v2"}`；可选 `fault`、`fault_after_bytes`、`throttle_bps` |
 | `GET /api/v1/pulls` / `/api/v1/pulls/{id}` | 拉取 job 列表/进度与结果（`reused_layers`、`evictions`、`error`） |
-| `GET /api/v1/usage` | 配额与占用：`quota_bytes/used_bytes/committed_layer_bytes/staging_bytes/free_bytes/utilization` |
+| `GET /api/v1/usage` | 配额与统一核算：`quota_bytes/used_bytes/committed_layer_bytes/staging_bytes`（磁盘口径），以及单列的 `pod_reserved_bytes`（Pod 临时盘预留合计）、`pull_reserved_bytes`（活动拉取已提前规划但尚未写盘的字节）、`reserved_bytes`、`accounted_bytes`、`allocatable_bytes`（还能分配的字节）、`free_bytes`（仅磁盘余量，向后兼容）、`pod_reservations[]`、`pull_reservations[]` |
 | `GET /api/v1/layers` | 每个层文件的摘要、物理大小、`referenced_by` 镜像 |
-| `POST /api/v1/pods` | 用已缓存镜像创建并启动 Pod：`{"image":"demo-app:v1","name":"web-1"}` |
+| `POST /api/v1/pods` | 用已缓存镜像创建并启动 Pod：`{"image":"demo-app:v1","name":"web-1"}`；可选 `reserve_bytes`（预留临时盘字节，缺省 `0`，也接受别名 `reserved_bytes`） |
 | `GET /api/v1/pods` / `/{id}` | Pod 列表/详情 |
 | `POST /api/v1/pods/{id}/stop` / `/start` | 模拟停止/启动 |
 | `DELETE /api/v1/pods/{id}` | 删除 Pod（释放镜像 pin） |
@@ -120,8 +129,12 @@ BASE_URL=http://127.0.0.1:8000 python3 scripts/demo.py
 错误体统一为 `{"error":{"code":..., "message":...}}`：
 `PULL_IN_PROGRESS`(409)、`IMAGE_NOT_AVAILABLE`(409)、`POD_ALREADY_EXISTS`(409)、
 `POD_NOT_FOUND`(404)、`IMAGE_NOT_FOUND`(404)、`PULL_JOB_NOT_FOUND`(404)、
-`RESET_DISABLED`(403)；job 级失败码：`INSUFFICIENT_SPACE`、`DOWNLOAD_INTERRUPTED`、
-`DIGEST_MISMATCH`、`SOURCE_ERROR`、`MANIFEST_ERROR`。
+`RESET_DISABLED`(403)、`POD_RECORD_WRITE_FAILED`(500，Pod 记录写盘失败且新 Pod
+已回滚)、`INSUFFICIENT_SPACE`(507，拉取清退仍不足**或** Pod 预留超出统一配额，
+错误体带 `quota_bytes/used_bytes/needed_bytes/shortfall_bytes` 及
+`pod_reserved_bytes/pull_reserved_bytes/requested_bytes`)；job 级失败码：
+`INSUFFICIENT_SPACE`、`DOWNLOAD_INTERRUPTED`、`DIGEST_MISMATCH`、
+`SOURCE_ERROR`、`MANIFEST_ERROR`。
 
 ### 拉取请求示例
 
@@ -139,12 +152,50 @@ curl -X POST localhost:8080/api/v1/images/pull -H 'Content-Type: application/jso
   -d '{"image":"demo-slow:v1","throttle_bps":131072}'
 ```
 
+### Pod 临时盘预留示例（慢拉取期间申请、删 Pod 释放）
+
+```bash
+# 先有一个已完整缓存的镜像（示例里先拉 demo-app:v1 并等其 succeeded）
+curl -X POST localhost:8080/api/v1/images/pull \
+  -H 'Content-Type: application/json' -d '{"image":"demo-app:v1"}'
+
+# 发起一个限速慢拉取，制造“下载尚未落盘”的窗口
+SLOW=$(curl -sS -X POST localhost:8080/api/v1/images/pull \
+  -H 'Content-Type: application/json' \
+  -d '{"image":"demo-slow:v1","throttle_bps":131072}' \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["job"]["id"])')
+
+# 慢拉取期间，用已缓存的 v1 创建批处理 Pod，并预留 512 KiB 临时盘。
+# 不必等下载结束，也不会触发镜像清退；预留与拉取的提前留量一起参与配额校验。
+curl -X POST localhost:8080/api/v1/pods \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"batch-temp","image":"demo-app:v1","reserve_bytes":524288}'
+
+# 单列 Pod 预留与还能分配的字节（pull_reserved_bytes 是拉取未写盘部分）
+curl -sS localhost:8080/api/v1/usage | python3 -m json.tool
+
+# 预留超过余量 -> 507 INSUFFICIENT_SPACE，不建 Pod、不占额度
+curl -i -X POST localhost:8080/api/v1/pods \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"too-big","image":"demo-app:v1","reserve_bytes":4194304}'
+
+# 停/启 Pod 预留都保留；删除 Pod 才释放
+curl -X POST localhost:8080/api/v1/pods/batch-temp/stop
+curl -X POST localhost:8080/api/v1/pods/batch-temp/start
+curl -X DELETE localhost:8080/api/v1/pods/batch-temp
+curl -sS localhost:8080/api/v1/usage | python3 -m json.tool
+```
+
+`./scripts/demo.sh` 的 **Scenario E** 把上述流程做成带 24 项断言的自动演示
+（观测 `pull_reserved_bytes`、预留后 `allocatable_bytes` 精确下降、
+`allocatable+1` 被 507 拒绝、删 Pod 后余量精确回升）。
+
 ## 配置（环境变量）
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `DATA_DIR` | `./data` | 数据根目录（Compose 中 `/data` + 命名卷） |
-| `CACHE_QUOTA_BYTES` | `67108864`（64 MiB） | 层文件 + staging 共享字节限额；Compose 设 4 MiB |
+| `CACHE_QUOTA_BYTES` | `67108864`（64 MiB） | 统一字节限额：层文件 + staging + Pod `reserve_bytes` 预留 + 活动拉取未写盘计划共享；Compose 设 4 MiB |
 | `PORT` | `8000` | 监听端口（同时用于推导默认 `REGISTRY_BASE_URL`） |
 | `HOST` | `0.0.0.0` | 监听地址 |
 | `REGISTRY_BASE_URL` | `http://127.0.0.1:$PORT` | 拉取器访问内置源的地址（容器内走 loopback） |
@@ -155,17 +206,34 @@ curl -X POST localhost:8080/api/v1/images/pull -H 'Content-Type: application/jso
 
 1. **单拉取槽**：进程内一个 `active_job_id` 同步预留；不排队，并发请求直接 409。
    因此部署必须单 worker（Dockerfile CMD 即单 uvicorn 进程）。
-2. **配额口径**：`used = blobs/sha256 下所有层文件字节 + staging 下所有字节`。
-   manifest/config 元数据以 JSON 记录保存，不计入层配额。
-3. **Pod 与 pin**：Pod 记录（无论 `running` 还是 `stopped`）都引用其镜像；
-   只有 `DELETE /pods/{id}` 才释放 pin。停止后仍可 start。
-4. **清退算法**：LRU 贪心 + 层引用计数；本次拉取的全部所需摘要强制保留
+2. **统一配额口径**：`CACHE_QUOTA_BYTES` 同时约束
+   `磁盘已用(blobs 层文件 + staging 部分)` + `Σ Pod.reserve_bytes`（持久预留）
+   + `Σ 活动拉取的未写盘计划(planned_download_bytes - bytes_downloaded)`。
+   `/usage` 中 `used_bytes` 仍是纯磁盘口径（向后兼容），`accounted_bytes` 是
+   含全部预留的合计，`allocatable_bytes = quota - accounted_bytes` 即“还能分配
+   的字节”。manifest/config 元数据以 JSON 记录保存，不计入层配额。
+3. **Pod 预留生命周期**：`reserve_bytes` 是批处理 Pod 临时盘的逻辑字节 hold，
+   随 `pods.json` 持久化；请求省略该字段或旧记录缺字段一律按 `0`；
+   stop/start 与服务重启都不改变预留；只有 `DELETE /pods/{id}` 释放。
+   建 Pod 前先做配额闸门：超额抛 `INSUFFICIENT_SPACE`(507)，此时不写入任何
+   状态；`pods.json` 原子替换写盘失败时回滚内存中的新 Pod，返回
+   `POD_RECORD_WRITE_FAILED`(500)，不留 Pod、不占额度。
+4. **Pod 与 pin**：Pod 记录（无论 `running` 还是 `stopped`）都引用其镜像；
+   只有 `DELETE /pods/{id}` 才释放 pin（同时释放预留）。停止后仍可 start。
+5. **拉取与预留互不侵占**：拉取规划时把 `Σ Pod.reserve_bytes` 计入预算
+   （`prepare_space` 的 `pod_reserved_bytes`），清退只能删无 Pod 镜像，
+   永远不能回收 Pod 预留；拉取在规划成功后即以 job 计划登记提前留量，
+   此后慢拉取期间新建的带预留 Pod 会把该未写盘部分从余量中扣除。
+   任一侧放不下都报 `INSUFFICIENT_SPACE`：拉取 job 失败并按既有回滚清理
+   本次 staging/新层；Pod 请求失败则不留记录。
+6. **清退算法**：LRU 贪心 + 层引用计数；本次拉取的全部所需摘要强制保留
    （即使属于被清退镜像），所以“本次拉取仍要用的共享层”不会被删。
-5. **失败回滚边界**：只删“本次新下载并提交”的层；此前已存在的复用层绝不删。
-   进程重启时启动清扫会清掉遗留 staging，并删除无记录引用的孤儿层 blob。
-6. **镜像可用性**：只有 manifest/config/全部层摘要校验通过并写入记录的镜像才是
+7. **失败回滚边界**：只删“本次新下载并提交”的层；此前已存在的复用层绝不删。
+   进程重启时启动清扫会清掉遗留 staging，并删除无记录引用的孤儿层 blob；
+   Pod 记录与预留不受启动清扫影响（`pods.json` 在 `cache/` 根目录，不被清扫）。
+8. **镜像可用性**：只有 manifest/config/全部层摘要校验通过并写入记录的镜像才是
    `available`；失败 job 不产生镜像记录，Pod 接口拒绝其引用。
-7. **清退后不找回**：被清退的空闲镜像从列表消失；需要时重新 pull 即可
+9. **清退后不找回**：被清退的空闲镜像从列表消失；需要时重新 pull 即可
    （共享层若仍被其他镜像引用则本来就在）。
 
 ## 自测
@@ -180,12 +248,17 @@ PYTHON=/path/to/venv/bin/python ./scripts/selfcheck.sh
 上有 `uv`，会自动创建项目内 `.venv` 并安装 `requirements.txt`；否则提示先
 `pip install -r requirements.txt`。
 
-- `tests/test_unit.py`（8 个用例）：OCI 层确定性摘要、种子共享 base、
+- `tests/test_unit.py`（16 个用例）：OCI 层确定性摘要、种子共享 base、
   配额/清退/引用计数/空间不足、PullManager 全流程（复用、断传回滚、Pod 守卫、
-  4 MiB 下精确清退 `demo-app:v2`、1 字节配额 `INSUFFICIENT_SPACE`）。
-- `tests/selftest.py`：自动在临时目录启动真实 uvicorn（随机端口），跑 40+ 项
+  4 MiB 下精确清退 `demo-app:v2`、1 字节配额 `INSUFFICIENT_SPACE`），以及
+  Pod `reserve_bytes` 全套语义（缺省/旧记录为 0、跨重载与停启持久、
+  配额闸门含拉取提前留量、写盘失败回滚、删除释放、拉取不得占用 Pod 预留、
+  慢拉取期间带预留 Pod 成功且拉取完成）。
+- `tests/selftest.py`：自动在临时目录启动真实 uvicorn（随机端口），跑 80+ 项
   HTTP 断言（含真实 socket 断传、409 锁竞争、Pod 并发操作、清退结果与磁盘
-  占用），最后运行 `scripts/demo.py` 的 37 项演示断言。
+  占用、慢拉取期间申请预留/超额 507/删 Pod 释放的精确核算，以及**杀掉并重启
+  uvicorn 后 Pod 预留仍在**），最后运行 `scripts/demo.py` 的 61 项演示断言
+  （含 Scenario E 预留演示）。
 
 最近一次自测结果与环境限制见 **[`docs/DELIVERY.md`](docs/DELIVERY.md)**。
 

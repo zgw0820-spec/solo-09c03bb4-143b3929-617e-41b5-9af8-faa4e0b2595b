@@ -50,6 +50,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     store = CacheStore(settings.data_dir / "cache", settings.quota_bytes)
     pods = PodManager(store)
     pulls = PullManager(settings, store, pods)
+    # Let Pod creation see the active pull's not-yet-written quota hold so a
+    # reservation during a slow pull cannot overlap the download plan.
+    pods.set_reservation_provider(pulls.pull_pending_reserved_bytes)
     source = RegistrySource(registry_root)
 
     @asynccontextmanager
@@ -74,8 +77,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         description=(
             "Single-node FastAPI image cache with an embedded OCI registry "
             "source, digest-verified layer reuse, a single global pull slot, "
-            "shared layer/staging byte quota, pod-aware LRU eviction and "
-            "failure rollback."
+            "a shared byte quota covering layer files, staging, durable Pod "
+            "temp-disk reservations and in-flight pull plans, pod-aware LRU "
+            "eviction and failure rollback."
         ),
         lifespan=lifespan,
     )

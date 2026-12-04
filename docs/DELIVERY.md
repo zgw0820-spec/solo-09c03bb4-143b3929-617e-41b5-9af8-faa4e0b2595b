@@ -3,6 +3,107 @@
 日期：2026-12-04。交付物位于 `/workspace`，是一个可直接 `docker compose up` 的
 FastAPI 单节点镜像缓存服务。
 
+---
+
+## 0. 本次增量：批处理 Pod 临时盘预留（2026-12-04 完成，已实测）
+
+在既有镜像缓存/清退/回滚能力上，新增 **Pod 临时盘字节预留** 与 **统一配额
+核算**。用户需求逐条落地如下：
+
+| 需求（原话要点） | 实现 | 实测 |
+|---|---|---|
+| 创建模拟 Pod 可填预留字节数；没填的请求和旧记录按 0 | `PodCreateRequest.reserve_bytes`（可选，`ge=0`，另接受别名 `reserved_bytes`）；`Pod.reserve_bytes: int = 0`；`Pod.from_dict` 对缺字段/旧文件/别名字段容错为 0；`PodManager.create(..., reserve_bytes=0)` | 单测 `test_reserve_defaults_zero...`、`test_legacy_pods_records_without_reserve_count_as_zero`；活体套件 alias 201 |
+| 预留、缓存层、下载暂存共用 `CACHE_QUOTA_BYTES`，合计不超额 | 新增 `store.QuotaSnapshot`（committed+staging+pod 预留+pull 未写盘计划）与 `store.check_reservation_fits()`；Pod 创建与拉取规划共用同一口径 | 单测 `test_quota_snapshot_math`；demo E 全链路数值对账 |
+| 停启 Pod、重启服务都保留预留；删 Pod 才释放 | 预留写入 `cache/pods.json`（原子 tmp+replace）；stop/start 不改字段；`PodManager` 启动重载；`DELETE` 移除并持久化 | 单测跨新 `PodManager` 重载 + stop/start；**活体套件真实杀掉并重启 uvicorn** 后 `restart-keeper` 的 131072 预留仍在（5 项 restart 断言）；另人工用 200000 预留重启核验 usage 精确 |
+| 慢拉取期间用已缓存镜像建 Pod 不用等下载、不靠清退 | Pod 创建只做镜像可用性 + 配额闸门，不调用任何清退；生产装配 `pods.set_reservation_provider(pulls.pull_pending_reserved_bytes)` | demo Scenario E 在 128 KiB/s 慢拉取进行中创建 512 KiB 预留 Pod 立即 201；单测 `test_reserved_pod_during_slow_pull_fits_and_pull_completes`（256 KiB/s 节流） |
+| 额度不足或 Pod 记录写盘失败就报错，不留新 Pod、不占额度 | 配额闸门在任何状态变更前；超额抛 `InsufficientSpaceError`(507, `INSUFFICIENT_SPACE`)；`_persist` 把 OSError 转 `PodRecordWriteError`(500, `POD_RECORD_WRITE_FAILED`)，create 捕获后从内存 `pods` 弹出新 Pod；delete 写盘失败则回滚内存记录 | 单测 `test_reservation_over_quota_fails...`（拒绝后 `pods==[]`、预留合计不变、后续合理请求成功）、`test_persist_failure_rolls_back_in_memory_pod`（monkeypatch 写盘 OSError → 500 且无残留）；活体 `allocatable+1` → 507 且 `over-reserve` 不在 Pod 列表 |
+| 拉取不能用掉已留给 Pod 的容量；不足报拉取失败并按原规则清理 | `prepare_space(..., pod_reserved_bytes=ΣPod.reserve_bytes)` 把预留计入 `used+预留+缺失- quota`；预留不可被清退回收（Pod 镜像本来就 pinned）；失败 job 的 error 带 `pod_reserved_bytes`，`_rollback` 仍删整个 staging 与本次新提交层 | 单测 `test_pull_cannot_spend_pod_reserved_capacity_and_still_rolls_back`（1.5 MiB 配额：v1≈787062 + 预留 100000 + slow≈1049089 → job `INSUFFICIENT_SPACE`、`evictions==[]`、无 `.part`、slow blob 不存在、committed 回到 v1 字节、Pod/预留完好） |
+| `/api/v1/usage` 单列 Pod 预留和还能分配字节；拉取提前留量未写盘部分也扣余量 | 新字段 `pod_reserved_bytes`、`pull_reserved_bytes`、`reserved_bytes`、`accounted_bytes`、`allocatable_bytes`（=quota−全部占用）、`available_bytes` 别名、`accounted_utilization`，以及 `pod_reservations[]`/`pull_reservations[]` 明细；`used_bytes/free_bytes/utilization` 保持原磁盘口径不变 | 活体 81 项断言含 `allocatable == quota-used-pod_reserved-pull_reserved`；demo E 观测到精确值（见下） |
+| 沿用可启动的 Docker Compose，附慢拉取期间申请预留、删 Pod 释放的 API 演示 | `docker-compose.yml` 结构/端口/健康检查/4 MiB 配额不变，仅更新配额口径注释；`scripts/demo.py` 新增 **Scenario E（24 项断言，打印等价 curl）**；`docs/DEMO.md` 新增第 7 节逐条 curl（含重启核验、拉取撞预留说明）；README 新增预留 curl 小节与语义约定 | `bash scripts/selfcheck.sh` 全绿（见下）；`docs/DEMO.md`/README 已更新 |
+
+### 本次实测结果（最终一次完整运行）
+
+```
+$ bash scripts/selfcheck.sh            # 系统 python3.11 无依赖 → 自动用 ~/.local/bin/uv
+                                        # 引导 /workspace/.venv（已加 --allow-existing 幂等）
+[selfcheck] == compileall ==            通过
+[selfcheck] == unit / in-process tests ==
+Ran 16 tests in 11.605s — OK            （原 8 个 + 新增 8 个）
+[selfcheck] == live HTTP self-test + narrated demo ==
+[selftest] HTTP checks: 81/81 passed    （原 54 项 + 新增 27 项）
+[selftest] ALL CHECKS PASSED
+scripts/demo.py 子进程: checks passed: 61/61   （原 37 项 + Scenario E 24 项）
+ALL DEMO CHECKS PASSED
+[selfcheck] ALL SELF-CHECKS PASSED      （日志 /tmp/edge-selfcheck-final.log，退出码 0）
+$ .venv/bin/ruff check app scripts tests   All checks passed!（ruff 0.17.6）
+```
+
+关键数值（4 MiB 配额、真实种子镜像，demo Scenario E 实测打印）：
+
+- 拉 `demo-app:v1` 后 `committed_layer_bytes=787062`（与基线交付记录一致）；
+- 慢拉 `demo-slow:v1` 规划后、首块落盘前：`pull_reserved_bytes=1049089`，
+  `accounted_bytes=1836151`，`allocatable_bytes=2358153`；
+- 创建 `reserve_bytes=524288` 的 `batch-temp` 后：
+  `pod_reserved_bytes=524288`、`allocatable_bytes=1833865`（恰好 −524288）、
+  `accounted_bytes=2360439 ≤ 4194304`；
+- 以 `allocatable+1=1833866` 申请 → HTTP 507 `INSUFFICIENT_SPACE`，Pod 未创建、
+  预留仍为 524288；
+- stop/start 后预留不变；慢拉成功后 `pull_reserved_bytes=0`，磁盘
+  `used_bytes=1836151`（v1+slow 物理层），Pod 预留仍 524288，
+  `allocatable=1833865`；
+- 删除 `batch-temp` 后 `pod_reserved_bytes=0`、`allocatable=2358153`
+  （恰好 +524288，与删除前差额精确相等）。
+- 重启持久性人工核验：预留 200000 的 `restart-check` 在杀掉 uvicorn、用同一
+  `DATA_DIR` 重启后仍在，`usage.pod_reserved_bytes=200000`、
+  `allocatable=2158153`（=4194304−1836151−200000），`data/cache/pods.json`
+  中记录正确；selftest 内置的重启用例（131072）同样 5/5 通过。
+
+### 改动文件清单（本次增量）
+
+```
+app/errors.py      InsufficientSpaceError 增加预留上下文字段；新增 PodRecordWriteError(500)
+app/store.py      QuotaSnapshot/quota_snapshot/check_reservation_fits；
+                  prepare_space 纳入 pod_reserved_bytes 与诊断
+app/pods.py       Pod.reserve_bytes + from_dict 旧记录/别名兼容；
+                  创建配额闸门、写盘失败回滚、删除失败回滚、预留合计与
+                  拉取预留 provider 钩子
+app/puller.py     PullJob.planned_download_bytes；
+                  PullManager.pull_pending_reserved_bytes；规划传入 Pod 预留；
+                  job 错误带出预留字段；job 字典含 pull_reserved_bytes
+app/api.py        PodCreateRequest.reserve_bytes（+reserved_bytes 别名）；
+                  /usage 统一核算字段与明细；create 透传预留
+app/main.py       装配 pods 的拉取预留 provider
+scripts/demo.py   新增 Scenario E（24 断言 + curl 打印）
+scripts/selfcheck.sh  uv venv 加 --allow-existing，引导可幂等重跑
+tests/test_unit.py  8 → 16 个用例（6 个预留逻辑 + 2 个拉取/预留集成）
+tests/selftest.py   54 → 81 项 HTTP 断言（含真实 uvicorn 重启持久性）
+docker-compose.yml  配额口径注释更新（端口/卷/配额值不变）
+README.md          特性、API 表、错误码、预留 curl 小节、语义约定 2–9、自测计数
+docs/DEMO.md       新增第 7 节逐条 curl（预留申请/超额/停启/释放/重启/拉取撞预留）
+```
+
+未改 `Dockerfile`、`requirements.txt`、`app/oci.py`、`app/seed.py`、
+`app/registry.py`、`app/config.py`：种子尺寸与 OCI 行为不变，既有清退/回滚
+测试全部保持通过。
+
+### 本次仍未做 / 环境限制（不夸大）
+
+- 沙箱仍**没有 Docker daemon**（无 docker/podman、无 root），未实际执行
+  `docker compose up --build`；已验证 `docker-compose.yml` YAML 可解析、
+  服务定义与基线一致，且应用以与 Dockerfile CMD 相同的
+  `python -m uvicorn app.main:app` 方式在真实端口通过全部 HTTP 测试。
+  目标 Docker 主机上 `docker compose up --build -d && ./scripts/demo.sh`
+  应复现 61/61（Scenario E 按 4 MiB 调过）。
+- 预留仍是**逻辑字节预算**（按文件 `st_size`/manifest 声明尺寸核算），
+  没有为每个 Pod 创建真实 tmpfs/独立目录或注入物理 `ENOSPC`；Pod 依旧是
+  模拟记录，不启动真实容器。写盘失败路径用 monkeypatch + 原子写设计覆盖。
+- 拉取提前留量是**进程内**记账（由 job 进度派生，job 历史本就仅内存）；
+  重启后活动拉取不存在、staging 由启动清扫清理，Pod 预留（持久）不受影响。
+- 服务无鉴权/TLS/多租户、单 worker 约束不变；改动未提交 git（按约定
+  未经要求不 commit），工作区可直接 `git diff`/`git add` 审阅。
+
+---
+
 ## 1. 需求逐条对照（做成了什么）
 
 | 需求 | 实现位置 | 状态 |

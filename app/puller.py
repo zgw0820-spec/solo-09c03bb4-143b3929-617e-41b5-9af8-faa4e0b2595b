@@ -89,6 +89,12 @@ class PullJob:
     layers_done: int = 0
     bytes_total: int = 0
     bytes_downloaded: int = 0
+    #: Sum of descriptor sizes of layers this job must actually download
+    #: (layers already present at planning time are excluded).  This is the
+    #: pull's early quota reservation; the not-yet-on-disk remainder
+    #: (``planned_download_bytes - bytes_downloaded``) is deducted from
+    #: ``/usage`` allocatable while the job is active.
+    planned_download_bytes: int = 0
     current_digest: str | None = None
     reused_layers: list[str] = field(default_factory=list)
     new_layers: list[str] = field(default_factory=list)
@@ -118,6 +124,12 @@ class PullJob:
             "layers_done": self.layers_done,
             "bytes_total": self.bytes_total,
             "bytes_downloaded": self.bytes_downloaded,
+            "planned_download_bytes": self.planned_download_bytes,
+            "pull_reserved_bytes": max(
+                0, self.planned_download_bytes - self.bytes_downloaded
+            )
+            if self.status == "pulling"
+            else 0,
             "current_digest": self.current_digest,
             "reused_layers": self.reused_layers,
             "new_layers": self.new_layers,
@@ -155,6 +167,23 @@ class PullManager:
 
     def get_job(self, job_id: str) -> PullJob | None:
         return self.jobs.get(job_id)
+
+    def pull_pending_reserved_bytes(self) -> int:
+        """Bytes reserved by active pulls that are not yet on disk.
+
+        For every in-flight job the early hold is its planned download size
+        minus the bytes already streamed (those bytes are already counted as
+        staging/committed disk usage).  Terminal jobs contribute zero, so the
+        hold is released automatically on success or rollback with no explicit
+        ledger entry to leak.  The global single-pull slot means this is at
+        most one job in practice.
+        """
+        total = 0
+        for job in self.jobs.values():
+            if job.status != "pulling":
+                continue
+            total += max(0, job.planned_download_bytes - job.bytes_downloaded)
+        return total
 
     # ------------------------------------------------------------- submission
 
@@ -213,10 +242,25 @@ class PullManager:
             job.reused_layers = [
                 layer.digest for layer in layers if self.store.layer_exists(layer.digest)
             ]
+            # Early quota hold: only layers that still have to be downloaded.
+            # From this point on ``pull_pending_reserved_bytes()`` deducts the
+            # unwritten remainder from /usage allocatable and from Pod create
+            # checks, even before the first chunk lands in staging.
+            job.planned_download_bytes = sum(
+                layer.size
+                for layer in layers
+                if not self.store.layer_exists(layer.digest)
+            )
 
-            # Quota-aware eviction against pod pins + this pull's required set.
+            # Quota-aware eviction against pod pins + durable Pod reservations
+            # + this pull's required set.  Pod reservation bytes can never be
+            # reclaimed by eviction, so they shrink the room available to pull.
             job.phase = "evicting"
-            actions = self.store.prepare_space(layers, self.pods.pinned_keys())
+            actions = self.store.prepare_space(
+                layers,
+                self.pods.pinned_keys(),
+                pod_reserved_bytes=self.pods.pod_reserved_bytes(),
+            )
             job.evictions = [action.to_dict() for action in actions]
             if actions:
                 logger.info(
@@ -436,6 +480,8 @@ class PullManager:
                     "needed_bytes": exc.needed_bytes,
                     "shortfall_bytes": exc.shortfall,
                     "evicted": exc.evicted,
+                    "pod_reserved_bytes": exc.pod_reserved_bytes,
+                    "pull_reserved_bytes": exc.pull_reserved_bytes,
                 }
             )
         logger.warning("pull %s failed for %s: [%s] %s", job.id, job.reference, code, message)

@@ -26,7 +26,9 @@ if ! "$PYTHON" -c "import fastapi, uvicorn, httpx" >/dev/null 2>&1; then
   if [ -n "$UV_BIN" ]; then
     VENV="${VENV:-$ROOT/.venv}"
     echo "[selfcheck] $PYTHON lacks dependencies; creating $VENV with uv ($UV_BIN)"
-    "$UV_BIN" venv "$VENV"
+    # --allow-existing keeps the entry point idempotent when a project venv
+    # was already created (e.g. by a previous run or the developer).
+    "$UV_BIN" venv --allow-existing "$VENV"
     "$UV_BIN" pip install --python "$VENV/bin/python" -r "$ROOT/requirements.txt"
     PYTHON="$VENV/bin/python"
   else

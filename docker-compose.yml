@@ -9,9 +9,11 @@ services:
       # Host port 8080 -> container port 8000.
       - "8080:8000"
     environment:
-      # Single byte budget shared by committed layer files and staging.
+      # Single byte budget shared by committed layer files, download staging,
+      # durable Pod reserve_bytes holds and the active pull's unwritten plan.
       # 4 MiB is deliberately tight and matches the bundled demo fixtures so
-      # the quota/eviction scenario is deterministic (see docs/DEMO.md).
+      # the quota/eviction/reservation scenario is deterministic
+      # (see docs/DEMO.md sections 6-7).
       CACHE_QUOTA_BYTES: "4194304"
       DATA_DIR: /data
       ENABLE_RESET: "true"        # demo/test helper POST /api/v1/admin/reset

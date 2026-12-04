@@ -10,10 +10,19 @@ cache/
   pods.json                   # simulated pod records (managed by PodManager)
 ```
 
-Quota is a single byte budget over **committed layer files + staging bytes**.
+Quota is a single byte budget over **committed layer files + staging bytes +
+durable Pod ``reserve_bytes`` holds + the not-yet-written plan of an active
+pull**.  The Pod reservations are logical temp-disk holds for batch workloads
+and are persisted in ``pods.json`` (survive stop/start and process restart;
+only deleting the Pod releases them).  A pull registers its remaining download
+plan in memory (``PullJob.planned_download_bytes - bytes_downloaded``) so a
+Pod created while a slow pull is streaming cannot spend capacity the pull has
+already planned for.
+
 Eviction only removes complete images that no pod references, and deletes a
 layer file only when no remaining image record *and* the in-flight pull's
-required digest set still need it.
+required digest set still need it.  Eviction never touches reservation bytes
+and a pull can never consume capacity held by Pod reservations.
 """
 
 from __future__ import annotations
@@ -109,6 +118,61 @@ class EvictionAction:
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+
+@dataclass(frozen=True)
+class QuotaSnapshot:
+    """Point-in-time view of the shared ``CACHE_QUOTA_BYTES`` budget.
+
+    ``disk_used_bytes`` is the physically present layer/staging bytes
+    (the historical ``used_bytes`` semantics).  ``accounted_bytes`` additionally
+    counts logical holds that will consume the budget: durable Pod temp-disk
+    reservations and the unwritten portion of an active pull's download plan.
+    ``allocatable_bytes`` is what a new Pod reservation (or any new allocation)
+    may still claim without exceeding the quota.
+    """
+
+    quota_bytes: int
+    committed_bytes: int
+    staging_bytes: int
+    pod_reserved_bytes: int = 0
+    pull_reserved_bytes: int = 0
+
+    @property
+    def disk_used_bytes(self) -> int:
+        return self.committed_bytes + self.staging_bytes
+
+    @property
+    def reservation_bytes(self) -> int:
+        return self.pod_reserved_bytes + self.pull_reserved_bytes
+
+    @property
+    def accounted_bytes(self) -> int:
+        return self.disk_used_bytes + self.reservation_bytes
+
+    @property
+    def free_disk_bytes(self) -> int:
+        """Headroom counting only bytes currently on disk (back-compat field)."""
+        return max(0, self.quota_bytes - self.disk_used_bytes)
+
+    @property
+    def allocatable_bytes(self) -> int:
+        """Bytes still available for new reservations after every hold."""
+        return max(0, self.quota_bytes - self.accounted_bytes)
+
+    def to_dict(self) -> dict:
+        return {
+            "quota_bytes": self.quota_bytes,
+            "used_bytes": self.disk_used_bytes,
+            "committed_layer_bytes": self.committed_bytes,
+            "staging_bytes": self.staging_bytes,
+            "pod_reserved_bytes": self.pod_reserved_bytes,
+            "pull_reserved_bytes": self.pull_reserved_bytes,
+            "reserved_bytes": self.reservation_bytes,
+            "accounted_bytes": self.accounted_bytes,
+            "free_bytes": self.free_disk_bytes,
+            "allocatable_bytes": self.allocatable_bytes,
+        }
 
 
 class CacheStore:
@@ -227,6 +291,59 @@ class CacheStore:
     def free_bytes(self) -> int:
         return max(0, self.quota_bytes - self.used_bytes())
 
+    def quota_snapshot(
+        self,
+        *,
+        pod_reserved_bytes: int = 0,
+        pull_reserved_bytes: int = 0,
+    ) -> QuotaSnapshot:
+        """Build the unified quota view from live disk scans + reservation holds."""
+        return QuotaSnapshot(
+            quota_bytes=self.quota_bytes,
+            committed_bytes=self.committed_bytes(),
+            staging_bytes=self.staging_bytes(),
+            pod_reserved_bytes=max(0, int(pod_reserved_bytes)),
+            pull_reserved_bytes=max(0, int(pull_reserved_bytes)),
+        )
+
+    def check_reservation_fits(
+        self,
+        requested_bytes: int,
+        *,
+        pod_reserved_bytes: int,
+        pull_reserved_bytes: int = 0,
+        subject: str = "reservation",
+    ) -> QuotaSnapshot:
+        """Gate a new logical reservation against the shared quota.
+
+        Raises :class:`InsufficientSpaceError` (507) when
+        ``accounted + requested > quota``.  The caller must perform any state
+        mutation only after this returns.
+        """
+        requested = max(0, int(requested_bytes))
+        snapshot = self.quota_snapshot(
+            pod_reserved_bytes=pod_reserved_bytes,
+            pull_reserved_bytes=pull_reserved_bytes,
+        )
+        overflow = snapshot.accounted_bytes + requested - self.quota_bytes
+        if overflow <= 0:
+            return snapshot
+        raise InsufficientSpaceError(
+            f"{subject} of {requested} byte(s) does not fit the shared "
+            f"CACHE_QUOTA_BYTES={self.quota_bytes}: disk={snapshot.disk_used_bytes} "
+            f"(committed={snapshot.committed_bytes}, staging={snapshot.staging_bytes}), "
+            f"pod_reserved={snapshot.pod_reserved_bytes}, "
+            f"pull_reserved={snapshot.pull_reserved_bytes}; "
+            f"the request exceeds the budget by {overflow} byte(s)",
+            quota_bytes=self.quota_bytes,
+            used_bytes=snapshot.disk_used_bytes,
+            needed_bytes=requested,
+            shortfall=overflow,
+            pod_reserved_bytes=snapshot.pod_reserved_bytes,
+            pull_reserved_bytes=snapshot.pull_reserved_bytes,
+            requested_bytes=requested,
+        )
+
     def layer_referenced_by(self, digest: str) -> list[str]:
         """Keys of complete image records that reference ``digest``."""
         return [
@@ -297,6 +414,8 @@ class CacheStore:
         self,
         required_layers: list[LayerInfo],
         pinned_keys: set[str],
+        *,
+        pod_reserved_bytes: int = 0,
     ) -> list[EvictionAction]:
         """Make room for a pull's missing layers.
 
@@ -304,6 +423,11 @@ class CacheStore:
         (already-present digests are reused and cost nothing).  Images whose
         key is in ``pinned_keys`` (images used by any pod record) are never
         candidates.  Candidates are evicted oldest-``last_used_at`` first.
+
+        Durable Pod ``reserve_bytes`` holds (``pod_reserved_bytes``) are part
+        of the same budget and can never be reclaimed by eviction: the pull is
+        planned against ``disk + pod_reserved + missing`` so it cannot spend
+        capacity already reserved for batch Pod temp disks.
 
         Raises :class:`InsufficientSpaceError` if evicting every idle image is
         still not enough.  The eviction actions actually performed are returned
@@ -315,8 +439,11 @@ class CacheStore:
             for layer in required_layers
             if not self.layer_exists(layer.digest)
         )
+        pod_reserved = max(0, int(pod_reserved_bytes))
         used = self.used_bytes()
-        free_needed = used + missing_bytes - self.quota_bytes
+        # The pull will materialise ``missing_bytes`` on disk; Pod reservations
+        # are logical holds that stay occupied for the Pod's lifetime.
+        free_needed = used + pod_reserved + missing_bytes - self.quota_bytes
         if free_needed <= 0:
             return []
 
@@ -369,14 +496,19 @@ class CacheStore:
 
         if freed_total < free_needed:
             used_now = self.used_bytes()
-            shortfall = max(0, used_now + missing_bytes - self.quota_bytes)
+            shortfall = max(
+                0,
+                used_now + pod_reserved + missing_bytes - self.quota_bytes,
+            )
             raise InsufficientSpaceError(
                 "cache quota exhausted: evicted all pod-free images but "
-                f"{shortfall} more byte(s) are needed for the pull",
+                f"{shortfall} more byte(s) are needed for the pull "
+                f"(with {pod_reserved} byte(s) held by Pod reservations)",
                 quota_bytes=self.quota_bytes,
                 used_bytes=used_now,
                 needed_bytes=missing_bytes,
                 shortfall=shortfall,
                 evicted=[action.to_dict() for action in actions],
+                pod_reserved_bytes=pod_reserved,
             )
         return actions
